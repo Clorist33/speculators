@@ -1,4 +1,5 @@
 from hs_connectors.transfer import (
+    ChunkedFileBackend,
     FileBackend,
     FileTransfer,
     FP8Backend,
@@ -10,6 +11,7 @@ from hs_connectors.transfer import (
 )
 
 __all__ = [
+    "ChunkedFileBackend",
     "FP8Backend",
     "FP8Transfer",
     "FileBackend",

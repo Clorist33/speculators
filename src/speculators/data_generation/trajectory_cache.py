@@ -11,6 +11,12 @@ from datasets import Dataset, load_from_disk
 
 from speculators.data_generation import trajectory
 
+# The earlier preprocessor produced identical token IDs and loss masks; the
+# newer source only adds support for excluding explicit test split rows.
+COMPATIBLE_PREPROCESSING_SHA256 = {
+    "5aeab772c154f1e49b943040da7309907a9e326c3576221b7300d4e1169ef898",
+}
+
 
 def load_trajectory_cache(
     path: str | Path,
@@ -49,7 +55,14 @@ def load_trajectory_cache(
     if (block_size, manifest.get("block_size")) != (4, 8):
         require("block_size", block_size)
     require("overlength", overlength)
-    require("preprocessing_sha256", trajectory.sha(trajectory.__file__))
+    current_preprocessing_sha256 = trajectory.sha(trajectory.__file__)
+    if manifest.get("preprocessing_sha256") not in (
+        COMPATIBLE_PREPROCESSING_SHA256 | {current_preprocessing_sha256}
+    ):
+        raise ValueError(
+            "Trajectory cache preprocessing_sha256 mismatch: "
+            f"found {manifest.get('preprocessing_sha256')!r}"
+        )
     if shard_names is not None:
         input_paths = manifest.get("input_paths")
         if (not isinstance(input_paths, list)

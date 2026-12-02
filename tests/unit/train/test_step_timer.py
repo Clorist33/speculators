@@ -1,8 +1,9 @@
 from unittest.mock import patch
 
 import pytest
+import torch
 
-from speculators.train.trainer import _StepTimer
+from speculators.train.trainer import Trainer, TrainerConfig, _StepTimer
 
 
 def test_disabled_timer_returns_none():
@@ -117,3 +118,27 @@ def test_zero_step_ms_returns_zero_throughput():
     assert profile is not None
     assert profile["tokens_per_s"] == 0.0
     assert profile["fetch_frac"] == 0.0
+
+
+def test_first_step_profile_flushes_on_oom_and_runs_once(tmp_path):
+    trainer = Trainer.__new__(Trainer)
+    trainer.config = TrainerConfig(
+        lr=1e-3,
+        num_epochs=1,
+        save_path=str(tmp_path),
+        profile_first_step=True,
+        profile_output_dir=str(tmp_path / "profile"),
+    )
+    trainer.rank = 0
+    trainer._first_step_profiled = False
+
+    with patch("torch_npu.profiler.profile") as mock_profile:
+        with pytest.raises(torch.OutOfMemoryError):
+            with trainer._profile_first_training_step():
+                raise torch.OutOfMemoryError("simulated backward OOM")
+        mock_profile.return_value.step.assert_called_once()
+        with trainer._profile_first_training_step():
+            pass
+        mock_profile.assert_called_once()
+
+    assert (tmp_path / "profile").is_dir()

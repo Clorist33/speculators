@@ -206,6 +206,22 @@ class FileBackend(HiddenStatesBackend):
         }
 
 
+@HiddenStatesBackend.register("file_chunked")
+class ChunkedFileBackend(FileBackend):
+    """File backend that extracts completed requests in adaptive chunks."""
+
+    @staticmethod
+    def build_kv_transfer_config(args: argparse.Namespace) -> dict[str, Any]:
+        return {
+            "kv_connector": "ChunkedHiddenStatesConnector",
+            "kv_role": "kv_producer",
+            "kv_connector_module_path": "hs_connectors.chunked_hidden_states_connector",
+            "kv_connector_extra_config": {
+                "shared_storage_path": args.hidden_states_path,
+            },
+        }
+
+
 # ---------------------------------------------------------------------------
 # FP8 backend (shared filesystem, quantized hidden states)
 # ---------------------------------------------------------------------------

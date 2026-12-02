@@ -12,11 +12,14 @@ from transformers.models.qwen3.modeling_qwen3 import (
 
 from speculators.losses import LossConfig, resolve_loss_config
 from speculators.model import DraftVocabMixin, SpeculatorModel
-from speculators.models.attention import create_float_mask
+from speculators.models.attention import create_float_mask, create_npu_blocked_mask
 from speculators.models.dflash import DFlashSpeculatorConfig
 from speculators.models.dflash.attention import create_anchor_block_mask_mod
 from speculators.models.dflash.metrics import compute_metrics
-from speculators.models.dflash.model_definitions import Qwen3DFlashDecoderLayer
+from speculators.models.dflash.model_definitions import (
+    NpuFusedRMSNorm,
+    Qwen3DFlashDecoderLayer,
+)
 from speculators.models.dflash.utils import (
     get_base_indices_for_anchored_blocks,
     select_anchors,
@@ -82,6 +85,8 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         self._create_mask_fn = (
             _compiled_create_block_mask
             if self._attn_impl == "simple_flex_attention"
+            else create_npu_blocked_mask
+            if self._attn_impl == "npu_fusion_attention_gqa"
             else create_float_mask
             if self._attn_impl == "eager"
             else create_mask
@@ -124,7 +129,12 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             config.transformer_layer_config.hidden_size,
             bias=False,
         )
-        self.hidden_norm = Qwen3RMSNorm(
+        hidden_norm_cls = (
+            NpuFusedRMSNorm
+            if self._attn_impl == "npu_fusion_attention_gqa"
+            else Qwen3RMSNorm
+        )
+        self.hidden_norm = hidden_norm_cls(
             config.transformer_layer_config.hidden_size,
             eps=config.transformer_layer_config.rms_norm_eps,  # type: ignore[arg-type]
         )

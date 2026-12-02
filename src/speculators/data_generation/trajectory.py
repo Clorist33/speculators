@@ -106,7 +106,7 @@ def sha(path):
 def load_trajectory_splits(path, shard_names: Sequence[str]):
     """Read selected source-line splits and reject group leakage across shards."""
     splits = {name: {} for name in shard_names}
-    groups = {"train": set(), "validation": set()}
+    groups = {"train": set(), "validation": set(), "test": set()}
     with Path(path).open() as handle:
         for line in handle:
             meta = json.loads(line)
@@ -120,8 +120,10 @@ def load_trajectory_splits(path, shard_names: Sequence[str]):
             groups[meta["split"]].add(meta["group_id"])
     if any(not entries for entries in splits.values()):
         raise ValueError("No trajectory split entries for one or more selected shards")
-    if groups["train"] & groups["validation"]:
-        raise ValueError("Train/validation trajectory group leakage")
+    if any(groups[left] & groups[right]
+           for left, right in (("train", "validation"), ("train", "test"),
+                               ("validation", "test"))):
+        raise ValueError("Trajectory group leakage across train/validation/test")
     return splits
 
 
@@ -239,6 +241,9 @@ def prepare_in_memory_trajectories(
                 if number not in splits[source.name]:
                     raise ValueError(f"Source {source.name} line {number} has no trajectory split")
                 meta = splits[source.name][number]
+                if meta['split'] == 'test':
+                    counts['heldout_test'] += 1
+                    continue
                 try:
                     row, info, _, _ = encode_trajectory(
                         json.loads(line), tokenizer, max_length, block_size, overlength

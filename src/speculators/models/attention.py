@@ -66,6 +66,63 @@ def flex_attention_forward(
     return attention_output, None
 
 
+def npu_fusion_attention_gqa_forward(
+    module: torch.nn.Module,  # noqa: ARG001
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    scaling: float | None = None,
+    dropout: float = 0.0,
+    **_kwargs,
+) -> tuple[torch.Tensor, None]:
+    """Run masked GQA on NPU without expanding KV heads to the Q head count.
+
+    This backend expects a boolean mask where True means blocked, matching
+    ``torch_npu.npu_fusion_attention``. DFlash builds that mask directly via
+    ``create_npu_blocked_mask`` rather than allocating a second inverse mask.
+    """
+    if query.device.type != "npu":
+        raise ValueError("npu_fusion_attention_gqa requires NPU tensors")
+    if key.shape[1] != value.shape[1] or query.shape[1] % key.shape[1] != 0:
+        raise ValueError("Q heads must be divisible by the shared KV head count")
+    if attention_mask is not None and attention_mask.dtype != torch.bool:
+        raise TypeError("npu_fusion_attention_gqa requires a boolean blocked mask")
+
+    import torch_npu  # noqa: PLC0415 - Only required for this NPU backend.
+
+    attention_output = torch_npu.npu_fusion_attention(
+        query,
+        key,
+        value,
+        head_num=query.shape[1],
+        input_layout="BNSD",
+        atten_mask=attention_mask,
+        scale=scaling if scaling is not None else query.shape[-1] ** -0.5,
+        keep_prob=1.0 - dropout,
+        sparse_mode=1 if attention_mask is not None else 0,
+    )[0]
+    return attention_output.transpose(1, 2).contiguous(), None
+
+
+def create_npu_blocked_mask(
+    mask_mod: Callable,
+    B: int | None = None,  # noqa: N803
+    H: int | None = None,  # noqa: N803
+    Q_LEN: int = 0,  # noqa: N803
+    KV_LEN: int = 0,  # noqa: N803
+    device: torch.device | str | None = None,
+) -> torch.Tensor:
+    """Build an NPU mask directly: True blocks attention, False keeps it."""
+
+    def blocked_mask_mod(b, h, q_idx, kv_idx):
+        return ~mask_mod(b, h, q_idx, kv_idx)
+
+    return _create_mask(
+        blocked_mask_mod, B=B, H=H, Q_LEN=Q_LEN, KV_LEN=KV_LEN, device=device
+    )
+
+
 def create_float_mask(
     mask_mod: Callable,
     B: int | None = None,  # noqa: N803
@@ -106,3 +163,6 @@ def block_mask_to_dense_attention_mask(
 # Singleton registry for attention functions (shared across all models)
 ALL_ATTENTION_FUNCTIONS = AttentionInterface()
 ALL_ATTENTION_FUNCTIONS.register("simple_flex_attention", flex_attention_forward)
+ALL_ATTENTION_FUNCTIONS.register(
+    "npu_fusion_attention_gqa", npu_fusion_attention_gqa_forward
+)

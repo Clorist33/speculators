@@ -44,6 +44,22 @@ def apply_rotary_pos_emb(
     return q_embed, k_embed
 
 
+class NpuFusedRMSNorm(Qwen3RMSNorm):
+    """Keep Qwen3 RMSNorm weights while avoiding full-length FP32 temporaries."""
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if hidden_states.device.type != "npu":
+            return super().forward(hidden_states)
+        if hidden_states.dtype != self.weight.dtype:
+            raise ValueError("NPU fused RMSNorm requires matching input and weight dtypes")
+
+        import torch_npu  # noqa: PLC0415 - Only required on the NPU path.
+
+        return torch_npu.npu_rms_norm(
+            hidden_states, self.weight, self.variance_epsilon
+        )[0]
+
+
 class Qwen3DFlashAttention(nn.Module):
     """Multi-headed attention from 'Attention Is All You Need' paper"""
 

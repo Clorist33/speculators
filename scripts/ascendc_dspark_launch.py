@@ -1,8 +1,40 @@
 """AscendC DSpark 启动辅助：输入检查及本次运行的草稿配置。"""
 import contextlib
+import json
+import math
 import os
 import sys
 from pathlib import Path
+
+
+def check_teacher_context_limit(text: dict, limit: int) -> str | None:
+    """Accept a longer teacher window only when the vLLM YaRN override covers it."""
+    native = text.get('max_position_embeddings')
+    if native is None or limit <= int(native):
+        return None
+    if os.environ.get('VLLM_ALLOW_LONG_MAX_MODEL_LEN') != '1':
+        return ('Teacher limit exceeds configured max_position_embeddings; '
+                'VLLM_ALLOW_LONG_MAX_MODEL_LEN=1 is required')
+    try:
+        overrides = json.loads(os.environ.get('VLLM_HF_OVERRIDES', ''))
+        rope = overrides['text_config']['rope_parameters']
+    except (ValueError, KeyError, TypeError):
+        return 'Teacher limit exceeds configured max_position_embeddings; supply valid VLLM_HF_OVERRIDES'
+    if not isinstance(rope, dict) or rope.get('rope_type') != 'yarn':
+        return 'Long teacher context requires a YaRN rope_parameters override'
+    original = rope.get('original_max_position_embeddings')
+    factor = rope.get('factor')
+    if (type(original) is not int or original != int(native)
+            or type(factor) not in (int, float)
+            or not math.isfinite(factor) or factor <= 1):
+        return 'YaRN original_max_position_embeddings or factor is invalid for this teacher'
+    if limit > original * factor:
+        return f'Teacher limit {limit} exceeds YaRN window {original * factor:g}'
+    native_rope = text.get('rope_parameters') or {}
+    for key in ('mrope_interleaved', 'mrope_section', 'partial_rotary_factor', 'rope_theta'):
+        if rope.get(key) != native_rope.get(key):
+            return f'YaRN override changes or omits native rope parameter {key}'
+    return None
 
 def check_vllm():
     import os
@@ -108,6 +140,27 @@ def check_config():
             assert int(os.environ[key]) > 8
         except (ValueError, AssertionError):
             errors.append(f'{key} must be an integer greater than 8')
+    draft_max_position = os.environ.get('DRAFT_MAX_POSITION_EMBEDDINGS')
+    seq_length = os.environ.get('SEQ_LENGTH', '')
+    if draft_max_position:
+        if (not draft_max_position.isdigit() or not seq_length.isdigit()
+                or int(draft_max_position) < int(seq_length) + expected['block_size']):
+            errors.append('DRAFT_MAX_POSITION_EMBEDDINGS must cover SEQ_LENGTH plus the draft block size')
+    draft_yarn_factor = os.environ.get('DRAFT_YARN_FACTOR')
+    if draft_yarn_factor:
+        original_raw = os.environ.get('DRAFT_YARN_ORIGINAL_MAX_POSITION_EMBEDDINGS', '')
+        if not draft_max_position or not original_raw.isdigit() or not seq_length.isdigit():
+            errors.append('Draft YaRN requires DRAFT_MAX_POSITION_EMBEDDINGS and a valid original context length')
+        else:
+            original = int(original_raw)
+            try:
+                factor = float(draft_yarn_factor)
+            except ValueError:
+                factor = float('nan')
+            if (original != layer.get('max_position_embeddings')
+                    or not math.isfinite(factor) or factor <= 1
+                    or int(seq_length) + expected['block_size'] > original * factor):
+                errors.append('Draft YaRN original context or factor is incompatible with the source checkpoint and training length')
     def devices(key):
         ids = os.environ[key].split(',')
         if not ids or any(not s.isdigit() for s in ids) or len(set(ids)) != len(ids):
@@ -115,9 +168,9 @@ def check_config():
         return set(ids)
     if os.environ['LAUNCH_TEACHER'] == '1':
         limit = int(os.environ['VLLM_MAX_MODEL_LEN'])
-        supported = text.get('max_position_embeddings')
-        if supported is not None and limit > int(supported):
-            errors.append(f'Teacher limit {limit} exceeds configured max_position_embeddings={supported}')
+        context_error = check_teacher_context_limit(text, limit)
+        if context_error is not None:
+            errors.append(context_error)
         cache = os.environ['VLLM_KV_CACHE_MEMORY_BYTES']
         print('Teacher memory:', f'explicit cache {cache} bytes/NPU (utilization does not size cache)' if cache
               else f'automatic cache, gpu-memory-utilization={os.environ["VLLM_GPU_MEMORY_UTILIZATION"]}')
@@ -144,6 +197,11 @@ def check_config():
     print('Teacher:', os.environ['MODEL'])
     print('Original draft teacher:', draft.get('speculators_config', {}).get('verifier', {}).get('name_or_path'))
     print('Draft: 5 layers, full vocabulary, aux=[2,10,20,30,37]; a run-local config will bind the new teacher')
+    if draft_max_position:
+        print('Run-local draft max_position_embeddings:', draft_max_position)
+    if draft_yarn_factor:
+        print('Run-local draft YaRN: factor=', draft_yarn_factor,
+              'original_max_position_embeddings=', original_raw)
     if errors:
         for error in errors:
             print('BLOCKED:', error)
@@ -204,11 +262,13 @@ def check_data():
             quarantine_path=os.environ.get('TRAJECTORY_QUARANTINE_PATH') or None,
             check_lines=True,
         )
-        assignments = [m for source in sources for m in splits[source.name].values()]
+        all_assignments = [m for source in sources for m in splits[source.name].values()]
+        assignments = [m for m in all_assignments if m['split'] != 'test']
         ntrain = sum(m['split'] == 'train' for m in assignments)
         if not 0 < ntrain < len(assignments):
             raise SystemExit('Both trajectory splits must be nonempty')
         print(f'Trajectory shards: {len(sources)}, assigned rows: {len(assignments)}, '
+              f'held-out test rows: {len(all_assignments) - len(assignments)}, '
               f'quarantined rows: {len(quarantined)}', file=sys.stderr)
         print(repr(ntrain / len(assignments)))
     elif os.environ.get('DATA_FORMAT') == 'trajectory-arrow':
@@ -225,6 +285,17 @@ def stage_draft():
     dst = Path(os.environ['INIT_DIR'])
     config = json.loads((src / 'config.json').read_text())
     config['speculators_config']['verifier']['name_or_path'] = str(Path(os.environ['MODEL']).resolve())
+    draft_max_position = os.environ.get('DRAFT_MAX_POSITION_EMBEDDINGS')
+    if draft_max_position:
+        config['transformer_layer_config']['max_position_embeddings'] = int(draft_max_position)
+    draft_yarn_factor = os.environ.get('DRAFT_YARN_FACTOR')
+    if draft_yarn_factor:
+        layer = config['transformer_layer_config']
+        rope = dict(layer.get('rope_parameters') or {})
+        rope.update(rope_type='yarn', factor=float(draft_yarn_factor),
+                    original_max_position_embeddings=int(
+                        os.environ['DRAFT_YARN_ORIGINAL_MAX_POSITION_EMBEDDINGS']))
+        layer['rope_parameters'] = rope
     # Only the read-only weight file is shared; never import old optimizer/run state.
     (dst / 'model.safetensors').symlink_to(src / 'model.safetensors')
     (dst / 'config.json').write_text(json.dumps(config, indent=2) + '\n')

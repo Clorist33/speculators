@@ -188,10 +188,13 @@ class DraftArgs(_Group):
         "sliding window attention layers. Full attention layers are always "
         "bidirectional. Defaults to True for DFlash2 and False otherwise.",
     )
-    draft_attn_impl: Literal["simple_flex_attention", "sdpa", "eager"] = Field(
+    draft_attn_impl: Literal[
+        "simple_flex_attention", "npu_fusion_attention_gqa", "sdpa", "eager"
+    ] = Field(
         default="simple_flex_attention",
-        description="Attention implementation for draft layers. Use 'sdpa' or 'eager' "
-        "for hardware that doesn't support flex attention. Not supported for MTP.",
+        description="Attention implementation for draft layers. Use "
+        "'npu_fusion_attention_gqa' for masked GQA on Ascend NPU, or 'sdpa' "
+        "and 'eager' where flex attention is unavailable. Not supported for MTP.",
     )
 
 
@@ -460,6 +463,14 @@ class TrainerArgs(_Group):
         description="Enable gradient checkpointing on decoder layers to save "
         "activation memory at the cost of ~30-50 percent slower backward. "
         "Recommended for 32K+ sequence lengths or large max_anchors.",
+    )
+    profile_first_step: bool = Field(
+        default=False,
+        description="Profile the first training forward and backward pass on rank 0.",
+    )
+    profile_output_dir: str | None = Field(
+        default=None,
+        description="Directory for first-step NPU profiler output.",
     )
     max_steps: int | None = Field(
         default=None,

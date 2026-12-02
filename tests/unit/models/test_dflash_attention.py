@@ -3,6 +3,7 @@
 import torch
 from torch.nn.attention.flex_attention import create_mask
 
+from speculators.models.attention import create_npu_blocked_mask
 from speculators.models.dflash.attention import create_anchor_block_mask_mod
 
 
@@ -124,3 +125,19 @@ def test_create_mask_each_query_sees_its_own_block():
     )
 
     assert bool(dense[0, 0].any(dim=-1).all())
+
+
+def test_npu_blocked_mask_inverts_anchor_mask_for_packed_documents():
+    total_seq_len, block_size = 16, 4
+    document_ids = _lengths_to_document_ids(torch.tensor([10, 6]), total_seq_len)
+    anchor_positions = torch.tensor([3, 8, 12])
+    mask_mod, q_len, kv_len = create_anchor_block_mask_mod(
+        document_ids, total_seq_len, anchor_positions, block_size
+    )
+    keep_mask = create_mask(
+        mask_mod, B=None, H=None, Q_LEN=q_len, KV_LEN=kv_len, device="cpu"
+    )
+    blocked_mask = create_npu_blocked_mask(
+        mask_mod, B=None, H=None, Q_LEN=q_len, KV_LEN=kv_len, device="cpu"
+    )
+    assert torch.equal(blocked_mask, ~keep_mask)

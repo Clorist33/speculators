@@ -330,3 +330,12 @@ def test_max_steps_explicit(monkeypatch):
 def test_max_steps_rejects_non_positive(monkeypatch):
     with pytest.raises(SystemExit):
         _parse(monkeypatch, ["--max-steps", "0"])
+
+
+def test_first_step_profile_cli_args(monkeypatch, tmp_path):
+    args = _parse(
+        monkeypatch,
+        ["--profile-first-step", "--profile-output-dir", str(tmp_path)],
+    )
+    assert args.profile_first_step is True
+    assert args.profile_output_dir == str(tmp_path)

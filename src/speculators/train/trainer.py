@@ -3,6 +3,8 @@ import logging
 import time
 import warnings
 from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
 from typing import Literal, NamedTuple
@@ -158,6 +160,8 @@ class TrainerConfig(NamedTuple):
     log_freq: int = 1
     fsdp_shard: bool = False
     gradient_checkpointing: bool = False
+    profile_first_step: bool = False
+    profile_output_dir: str | None = None
     max_steps: int | None = None
 
 
@@ -223,6 +227,9 @@ class Trainer:
         self.val_loader = val_loader
         self.is_distributed = is_distributed()
         self._progress_step_seconds: deque[float] = deque(maxlen=_PROGRESS_WINDOW_STEPS)
+        self._first_step_profiled = False
+        if config.profile_first_step and not config.profile_output_dir:
+            raise ValueError("profile_output_dir is required for profile_first_step")
         self.resume_from_checkpoint = config.resume_from_checkpoint
         acc = torch.accelerator.current_accelerator()
         self.device_type = acc.type if acc is not None else "cuda"
@@ -236,6 +243,50 @@ class Trainer:
         self.setup_trainer()
         self.setup_model()
         self.setup_optimizer()
+
+    @contextmanager
+    def _profile_first_training_step(self) -> Iterator[None]:
+        if (
+            not self.config.profile_first_step
+            or self.rank != 0
+            or self._first_step_profiled
+        ):
+            yield
+            return
+
+        import torch_npu  # noqa: PLC0415
+
+        self._first_step_profiled = True
+        output_dir = Path(self.config.profile_output_dir)  # type: ignore[arg-type]
+        output_dir.mkdir(parents=True, exist_ok=True)
+        root_logger.info(
+            "Profiling first training forward/backward to %s (raw trace)",
+            output_dir,
+        )
+        profiler = torch_npu.profiler.profile(
+            activities=[
+                torch_npu.profiler.ProfilerActivity.CPU,
+                torch_npu.profiler.ProfilerActivity.NPU,
+            ],
+            schedule=torch_npu.profiler.schedule(
+                wait=0, warmup=0, active=1, repeat=1
+            ),
+            on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(
+                str(output_dir), analyse_flag=False
+            ),
+            record_shapes=True,
+            profile_memory=True,
+            # with_stack=True segfaults with the installed torch_npu build.
+            with_stack=False,
+        )
+        with profiler:
+            try:
+                yield
+            finally:
+                try:
+                    profiler.step()
+                except Exception:
+                    root_logger.exception("Failed to flush first-step NPU profile")
 
     def _training_state_path(self, checkpoint: int | str) -> Path:
         return self.checkpointer.path / str(checkpoint) / "training_state.json"
@@ -550,17 +601,18 @@ class Trainer:
                 for k, v in batch.items()
             }
 
-            with torch.autocast(
-                self.device_type, dtype=self.config.hidden_states_dtype
-            ):
-                timer.mark("fetch")
-                _draft_tokens, loss, metrics = self.model(
-                    **gpu_batch, **(self.config.train_call_kwargs or {})
-                )
+            with self._profile_first_training_step():
+                with torch.autocast(
+                    self.device_type, dtype=self.config.hidden_states_dtype
+                ):
+                    timer.mark("fetch")
+                    _draft_tokens, loss, metrics = self.model(
+                        **gpu_batch, **(self.config.train_call_kwargs or {})
+                    )
 
-            timer.mark("fwd")
-            self._optimizers_zero_grad()
-            loss.backward()
+                timer.mark("fwd")
+                self._optimizers_zero_grad()
+                loss.backward()
             grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
             if (self.config.train_call_kwargs or {}).get(
                 "per_position_loss_weight"
